@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,7 +23,10 @@ var (
 	version    string
 )
 
-const connTimeoutInSecs = 10
+const (
+	connTimeoutInSecs = 10
+	maxHeaders        = 1000
+)
 
 func main() {
 	flag.Parse()
@@ -63,7 +68,14 @@ func main() {
 		os.Exit(10)
 	}
 
-	httpClient := &http.Client{Timeout: connTimeoutInSecs * time.Second}
+	log.Printf("got dataplane API key: %s", commonConfig.DataplaneAPIKey)
+
+	httpClient, err := NewHTTPClient(commonConfig.DataplaneAPIKey, true)
+	if err != nil {
+		log.Printf("Couldn't create HTTP client: %v", err)
+		os.Exit(10)
+	}
+
 	nginxClient, err := nginx.NewNginxClient(commonConfig.APIEndpoint, nginx.WithHTTPClient(httpClient))
 	if err != nil {
 		log.Printf("Couldn't create NGINX client: %v", err)
@@ -188,4 +200,78 @@ func getStreamUpstreamServerAddresses(server []nginx.StreamUpstreamServer) []str
 		streamUpstreamServerAddr = append(streamUpstreamServerAddr, s.Server)
 	}
 	return streamUpstreamServerAddr
+}
+
+// NewHTTPClient is a factory method to create a new Http Client configured for
+// working with NGINXaaS or the N+ api. If skipVerify is set to true, the http
+// transport will skip TLS certificate verification.
+func NewHTTPClient(apiKey string, skipVerify bool) (*http.Client, error) {
+	headers := NewHeaders(apiKey)
+	transport := NewTransport(skipVerify)
+	roundTripper := NewRoundTripper(headers, transport)
+
+	return &http.Client{
+		Transport:     roundTripper,
+		CheckRedirect: nil,
+		Jar:           nil,
+		Timeout:       time.Second * 10,
+	}, nil
+}
+
+// NewHeaders is a factory method to create a new basic Http Headers slice.
+func NewHeaders(apiKey string) []string {
+	headers := []string{
+		"Content-Type: application/json",
+		"Accept: application/json",
+	}
+
+	if apiKey != "" {
+		headers = append(headers, fmt.Sprintf("Authorization: ApiKey %s", apiKey))
+	}
+
+	return headers
+}
+
+// NewTransport is a factory method to create a new basic Http Transport.
+func NewTransport(skipVerify bool) *http.Transport {
+	//nolint:forcetypeassert
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig.InsecureSkipVerify = skipVerify
+
+	return transport
+}
+
+// RoundTripper is a simple type that wraps the default net/communication RoundTripper to add additional headers.
+type RoundTripper struct {
+	RoundTripper http.RoundTripper
+	Headers      []string
+}
+
+// NewRoundTripper is a factory method to create a new RoundTripper.
+func NewRoundTripper(headers []string, transport *http.Transport) *RoundTripper {
+	return &RoundTripper{
+		Headers:      headers,
+		RoundTripper: transport,
+	}
+}
+
+// RoundTrip This simply adds our default headers to the request before passing it on to the default RoundTripper.
+func (roundTripper *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if len(req.Header) > maxHeaders {
+		return nil, errors.New("request includes too many headers")
+	}
+
+	newRequest := new(http.Request)
+	*newRequest = *req
+	newRequest.Header = make(http.Header, len(req.Header))
+	for k, s := range req.Header {
+		newRequest.Header[k] = append([]string(nil), s...)
+	}
+	for _, s := range roundTripper.Headers {
+		split := strings.SplitN(s, ":", 2)
+		if len(split) >= 2 {
+			newRequest.Header[split[0]] = append([]string(nil), split[1])
+		}
+	}
+	return roundTripper.RoundTripper.RoundTrip(newRequest)
 }
